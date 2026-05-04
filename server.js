@@ -262,106 +262,107 @@ wss.on("connection", (ws) => {
       pttStates.delete(clientData.gamertag);
       voiceDetectionStates.delete(clientData.gamertag); // NUEVO
       clients.delete(ws);
-      
-      const updatedList = Array.from(clients.values()).map(c => c.gamertag);
-      broadcastToAll({
-        type: 'participants-list',
-        list: updatedList
-      });
+const express = require('express');
+const WebSocket = require('ws');
+const uuid = require('uuid');
+
+const app = express();
+const PORT = 3000;
+
+app.use(express.json());
+app.use(express.static('public')); // Web client files အတွက်
+
+// Store player data
+const players = new Map(); // playerName -> { bindCode, position, ws }
+
+// REST API - Receive player positions from Minecraft Addon
+app.post('/api/positions', (req, res) => {
+    const positions = req.body;
+    if (Array.isArray(positions)) {
+        for (const pos of positions) {
+            if (players.has(pos.name)) {
+                const player = players.get(pos.name);
+                player.position = { x: pos.x, y: pos.y, z: pos.z, dimension: pos.dimension };
+                players.set(pos.name, player);
+            }
+        }
     }
-  });
-
-  ws.on('error', (error) => {
-    const clientData = clients.get(ws);
-    const gamertag = clientData ? clientData.gamertag : 'Unknown';
-    console.error(`❌ Error en WebSocket para ${gamertag}:`, error.message);
-  });
-
-  if (minecraftData) {
-    ws.send(JSON.stringify({
-      type: 'minecraft-update',
-      data: minecraftData
-    }));
-  }
+    res.json({ status: 'ok' });
 });
 
-app.get("/health", (req, res) => {
-  const status = {
-    status: 'ok',
-    connected_users: clients.size,
-    minecraft_data: !!minecraftData,
-    ptt_active_users: pttStates.size,
-    voice_detection_users: voiceDetectionStates.size, // NUEVO
-    uptime: process.uptime()
-  };
-  res.json(status);
+// REST API - Bind player
+app.post('/api/bind', (req, res) => {
+    const { playerName, bindCode } = req.body;
+    if (players.has(playerName)) {
+        const player = players.get(playerName);
+        player.bindCode = bindCode;
+        players.set(playerName, player);
+    } else {
+        players.set(playerName, { bindCode, position: null, ws: null });
+    }
+    res.json({ status: 'ok' });
 });
 
-app.get("/gamertag/:tag", async (req, res) => {
-  const tag = req.params.tag;
-  const encoded = encodeURIComponent(tag);
-  const url = `https://xboxgamertag.com/search/${encoded}`;
+// WebSocket Server for browser clients
+const wss = new WebSocket.Server({ port: 8080 });
 
-  console.log("🔍 Verificando gamertag:", tag);
-
-  try {
-    const { data: html } = await axios.get(url);
-
-    const existe = html.includes("Gamerscore");
-
-    res.json({
-      gamertag: tag,
-      exists: existe
+wss.on('connection', (ws) => {
+    console.log('Browser connected');
+    let currentPlayerName = null;
+    
+    ws.on('message', (data) => {
+        const message = JSON.parse(data);
+        
+        switch (message.type) {
+            case 'bind':
+                // Player binds their browser to Minecraft account
+                const bindCode = message.bindCode;
+                let foundPlayer = null;
+                
+                for (const [name, player] of players) {
+                    if (player.bindCode === bindCode) {
+                        foundPlayer = name;
+                        break;
+                    }
+                }
+                
+                if (foundPlayer) {
+                    currentPlayerName = foundPlayer;
+                    const player = players.get(foundPlayer);
+                    player.ws = ws;
+                    players.set(foundPlayer, player);
+                    ws.send(JSON.stringify({ type: 'bind_success', playerName: foundPlayer }));
+                    console.log(`${foundPlayer} bound successfully`);
+                } else {
+                    ws.send(JSON.stringify({ type: 'bind_error', message: 'Invalid bind code' }));
+                }
+                break;
+                
+            case 'signal':
+                // Forward WebRTC signaling to target player
+                const { target, signal } = message;
+                const targetPlayer = players.get(target);
+                if (targetPlayer && targetPlayer.ws) {
+                    targetPlayer.ws.send(JSON.stringify({
+                        type: 'signal',
+                        from: currentPlayerName,
+                        signal: signal
+                    }));
+                }
+                break;
+        }
     });
-
-  } catch (err) {
-    console.error("❌ Error verificando gamertag:", err.message);
-    res.status(500).json({
-      error: "Verification failed",
-      message: err.message
+    
+    ws.on('close', () => {
+        if (currentPlayerName && players.has(currentPlayerName)) {
+            const player = players.get(currentPlayerName);
+            player.ws = null;
+            players.set(currentPlayerName, player);
+        }
     });
-  }
 });
 
-app.get("/ptt-states", (req, res) => {
-  const states = Array.from(pttStates.entries()).map(([gamertag, state]) => ({
-    gamertag,
-    ...state
-  }));
-  res.json({ pttStates: states });
-});
-
-// NUEVO: Endpoint para obtener estados de detección de voz
-app.get("/voice-states", (req, res) => {
-  const states = Array.from(voiceDetectionStates.entries()).map(([gamertag, state]) => ({
-    gamertag,
-    ...state
-  }));
-  res.json({ voiceStates: states });
-});
-
-process.on('SIGINT', () => {
-  console.log('\n🛑 Apagando servidor...');
-  
-  broadcastToAll({ type: 'server-shutdown' });
-  
-  wss.clients.forEach(client => {
-    client.close();
-  });
-  
-  server.close(() => {
-    console.log('✅ Servidor cerrado');
-    process.exit(0);
-  });
-});
-
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`🚀 EnviroVoice Server v2.2`);
-  console.log(`🌐 Servidor escuchando en puerto ${PORT}`);
-  console.log(`📡 WebSocket: ws://localhost:${PORT}`);
-  console.log(`🎮 Minecraft endpoint: POST http://localhost:${PORT}/minecraft-data`);
-  console.log(`💚 Health check: GET http://localhost:${PORT}/health`);
-  console.log(`🎙️ PTT states: GET http://localhost:${PORT}/ptt-states`);
-  console.log(`🎤 Voice states: GET http://localhost:${PORT}/voice-states`);
+app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+    console.log(`WebSocket signaling on port 8080`);
 });
